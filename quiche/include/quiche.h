@@ -267,7 +267,11 @@ void quiche_config_enable_hystart(quiche_config *config, bool v);
 // Configures whether to enable pacing (enabled by default).
 void quiche_config_enable_pacing(quiche_config *config, bool v);
 
-// Configures whether to mark sent packets with ECN and check the path.
+// Configures whether to use ECN: mark sent packets, check that the path
+// carries the marks, and report the marks of received packets to the peer.
+// Only the active path is marked, and only with CUBIC and Reno. The mark to
+// set on each packet is in the "ecn" field of quiche_send_info, and the mark
+// of each received packet goes in the "ecn" field of quiche_recv_info.
 void quiche_config_enable_ecn(quiche_config *config, bool v);
 
 // Configures whether to enable the CUBIC idle restart fix (enabled by default).
@@ -382,6 +386,15 @@ int quiche_conn_set_session(quiche_conn *conn, const uint8_t *buf, size_t buf_le
 // no timeout.
 int quiche_conn_set_max_idle_timeout(quiche_conn *conn, uint64_t v);
 
+// The ECN codepoints of the IP header (RFC 3168), with the same values as the
+// two ECN bits on the wire.
+enum quiche_ecn {
+    QUICHE_ECN_NOT_ECT = 0,
+    QUICHE_ECN_ECT1 = 1,
+    QUICHE_ECN_ECT0 = 2,
+    QUICHE_ECN_CE = 3,
+};
+
 typedef struct {
     // The remote address the packet was received from.
     struct sockaddr *from;
@@ -390,17 +403,17 @@ typedef struct {
     // The local address the packet was received on.
     struct sockaddr *to;
     socklen_t to_len;
+
+    // The ECN bits of the IP header the packet was received with, as a value
+    // of enum quiche_ecn, or 0 if they are not read. Ignored unless ECN is
+    // enabled with quiche_config_enable_ecn(). Only the two lowest bits are
+    // used, so the whole TOS or Traffic Class byte can be passed.
+    uint8_t ecn;
 } quiche_recv_info;
 
 // Processes QUIC packets received from the peer.
 ssize_t quiche_conn_recv(quiche_conn *conn, uint8_t *buf, size_t buf_len,
                          const quiche_recv_info *info);
-
-// Same as quiche_conn_recv(), but with the ECN bits of the received packet
-// (0 to 3). Pass a value above 3 when the ECN bits are not known.
-ssize_t quiche_conn_recv_with_ecn(quiche_conn *conn, uint8_t *buf,
-                                  size_t buf_len, const quiche_recv_info *info,
-                                  uint8_t ecn);
 
 typedef struct {
     // The local address the packet should be sent from.
@@ -413,17 +426,15 @@ typedef struct {
 
     // The time to send the packet out.
     struct timespec at;
+
+    // The ECN bits to set in the IP header of the packet, as a value of enum
+    // quiche_ecn. QUICHE_ECN_NOT_ECT unless ECN is enabled.
+    uint8_t ecn;
 } quiche_send_info;
 
 // Writes a single QUIC packet to be sent to the peer.
 ssize_t quiche_conn_send(quiche_conn *conn, uint8_t *out, size_t out_len,
                          quiche_send_info *out_info);
-
-// Same as quiche_conn_send(), and also returns in "out_ecn" the ECN bits
-// (0 to 3) to set on the outgoing packet.
-ssize_t quiche_conn_send_with_ecn(quiche_conn *conn, uint8_t *out,
-                                  size_t out_len, quiche_send_info *out_info,
-                                  uint8_t *out_ecn);
 
 // Returns the size of the send quantum, in bytes.
 size_t quiche_conn_send_quantum(const quiche_conn *conn);

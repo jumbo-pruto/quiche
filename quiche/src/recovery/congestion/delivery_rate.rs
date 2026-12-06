@@ -498,6 +498,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now + rtt,
                 None,
+                None,
                 "",
             )
             .unwrap();

@@ -873,14 +873,16 @@ pub struct RecvInfo<'a> {
     from_len: socklen_t,
     to: &'a sockaddr,
     to_len: socklen_t,
+    ecn: u8,
 }
 
 impl From<&RecvInfo<'_>> for crate::RecvInfo {
     fn from(info: &RecvInfo) -> crate::RecvInfo {
-        crate::RecvInfo {
-            from: std_addr_from_c(info.from, info.from_len),
-            to: std_addr_from_c(info.to, info.to_len),
-        }
+        crate::RecvInfo::new(
+            std_addr_from_c(info.from, info.from_len),
+            std_addr_from_c(info.to, info.to_len),
+        )
+        .with_ecn(EcnCodepoint::from_tos(info.ecn))
     }
 }
 
@@ -901,33 +903,6 @@ pub extern "C" fn quiche_conn_recv(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn quiche_conn_recv_with_ecn(
-    conn: &mut Connection, buf: *mut u8, buf_len: size_t, info: &RecvInfo,
-    ecn: u8,
-) -> ssize_t {
-    if buf_len > <ssize_t>::MAX as usize {
-        panic!("The provided buffer is too large");
-    }
-
-    let buf = unsafe { slice::from_raw_parts_mut(buf, buf_len) };
-
-    // Values above 3 mean the ECN bits are not known.
-    let ecn = match ecn {
-        0 => Some(EcnCodepoint::NotEct),
-        1 => Some(EcnCodepoint::Ect1),
-        2 => Some(EcnCodepoint::Ect0),
-        3 => Some(EcnCodepoint::Ce),
-        _ => None,
-    };
-
-    match conn.recv_with_ecn(buf, info.into(), ecn) {
-        Ok(v) => v as ssize_t,
-
-        Err(e) => e.to_c(),
-    }
-}
-
 #[repr(C)]
 pub struct SendInfo {
     from: sockaddr_storage,
@@ -936,6 +911,8 @@ pub struct SendInfo {
     to_len: socklen_t,
 
     at: timespec,
+
+    ecn: u8,
 }
 
 #[no_mangle]
@@ -955,32 +932,7 @@ pub extern "C" fn quiche_conn_send(
 
             std_time_to_c(&info.at, &mut out_info.at);
 
-            v as ssize_t
-        },
-
-        Err(e) => e.to_c(),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn quiche_conn_send_with_ecn(
-    conn: &mut Connection, out: *mut u8, out_len: size_t,
-    out_info: &mut SendInfo, out_ecn: &mut u8,
-) -> ssize_t {
-    if out_len > <ssize_t>::MAX as usize {
-        panic!("The provided buffer is too large");
-    }
-
-    let out = unsafe { slice::from_raw_parts_mut(out, out_len) };
-
-    match conn.send_with_ecn(out) {
-        Ok((v, info, ecn)) => {
-            out_info.from_len = std_addr_to_c(&info.from, &mut out_info.from);
-            out_info.to_len = std_addr_to_c(&info.to, &mut out_info.to);
-
-            std_time_to_c(&info.at, &mut out_info.at);
-
-            *out_ecn = ecn as u8;
+            out_info.ecn = info.ecn as u8;
 
             v as ssize_t
         },
@@ -1009,6 +961,8 @@ pub extern "C" fn quiche_conn_send_on_path(
             out_info.to_len = std_addr_to_c(&info.to, &mut out_info.to);
 
             std_time_to_c(&info.at, &mut out_info.at);
+
+            out_info.ecn = info.ecn as u8;
 
             v as ssize_t
         },

@@ -886,7 +886,7 @@ pub struct PktNumSpace {
     pub ack_elicited: bool,
 
     /// ECN marks counted on received packets, sent back in ACK frames.
-    /// `None` until a packet arrives with known ECN bits (RFC 9000 13.4.1).
+    /// `None` until a packet arrives with ECT(0), ECT(1) or CE.
     pub ecn_counts: Option<frame::EcnCounts>,
 }
 
@@ -918,12 +918,16 @@ impl PktNumSpace {
             self.largest_tx_pkt_num.max(Some(sent_pkt.pkt_num));
     }
 
-    /// Counts the ECN mark of a newly received packet. `None` means the ECN
-    /// bits are not known, so nothing is counted.
-    pub fn record_ecn(&mut self, ecn: Option<EcnCodepoint>) {
-        let Some(ecn) = ecn else {
+    /// Counts the ECN mark of a newly received packet.
+    ///
+    /// Not-ECT changes no count, and does not start reporting counts either:
+    /// an application that does not read the ECN bits passes Not-ECT, and must
+    /// not report counts (RFC 9000 13.4.1). A peer whose ECT(0) packets are
+    /// acked without counts stops marking, as it would with zero counts.
+    pub fn record_ecn(&mut self, ecn: EcnCodepoint) {
+        if ecn == EcnCodepoint::NotEct {
             return;
-        };
+        }
 
         let counts = self.ecn_counts.get_or_insert_with(Default::default);
 
