@@ -109,6 +109,9 @@ pub(crate) struct EcnSender {
     /// are shared by all packet number spaces, so one number is enough.
     test_start_pkt_num: u64,
 
+    /// Whether the peer reported a CE mark for the current test.
+    testing_ce: bool,
+
     /// Packets sent with ECT(0), for each packet number space.
     sent_ect0: [u64; Epoch::count()],
 
@@ -135,6 +138,7 @@ impl EcnSender {
             testing_sent: 0,
             testing_ptos: 0,
             test_start_pkt_num: 0,
+            testing_ce: false,
             sent_ect0: [0; Epoch::count()],
             acked: Default::default(),
         }
@@ -152,6 +156,7 @@ impl EcnSender {
         self.testing_sent = 0;
         self.testing_ptos = 0;
         self.test_start_pkt_num = next_pkt_num;
+        self.testing_ce = false;
     }
 
     /// Returns the codepoint for the next datagram on the active path (no
@@ -224,9 +229,10 @@ impl EcnSender {
     /// Takes the counts of an ACK frame as the baseline for the next one,
     /// without checking them.
     ///
-    /// Returns `true` if the CE count went up on a path that has not failed:
-    /// a congestion signal, even from an ACK that is not checked (RFC 9002
-    /// Appendix A.7).
+    /// Returns `true` if the CE count went up on a capable path: a congestion
+    /// signal, even from an ACK that is not checked (RFC 9002 Appendix A.7).
+    /// Before the path is capable, CE marks are not taken as congestion (RFC
+    /// 9002 Section 7.1): the path may set CE on every packet.
     pub(crate) fn set_baseline(
         &mut self, epoch: Epoch, counts: &EcnCounts,
     ) -> bool {
@@ -237,7 +243,7 @@ impl EcnSender {
         acked.ect1_count = acked.ect1_count.max(counts.ect1_count);
         acked.ecn_ce_count = acked.ecn_ce_count.max(counts.ecn_ce_count);
 
-        new_ce && self.state != State::Failed
+        new_ce && self.state == State::Capable
     }
 
     /// Checks the ECN counts of an ACK frame (RFC 9000 Section 13.4.2.1).
@@ -246,7 +252,9 @@ impl EcnSender {
     /// are the ECT(0) packets that the ACK newly acknowledges on the active
     /// path.
     ///
-    /// Returns `true` if the CE count went up, unless the path failed.
+    /// Returns `true` if the path is capable and has new CE marks, which are a
+    /// congestion signal (RFC 9002 Section 7.1). When this ACK makes the path
+    /// capable, that includes the CE marks seen during the test.
     pub(crate) fn validate(
         &mut self, epoch: Epoch, counts: &EcnCounts, acked: NewlyAckedEct0,
     ) -> bool {
@@ -259,7 +267,7 @@ impl EcnSender {
         let congestion = self.set_baseline(epoch, counts);
 
         // Without newly acked ECT(0) packets there is nothing to check, but a
-        // CE mark is still congestion.
+        // CE mark on a capable path is still congestion.
         if acked.count == 0 || self.state == State::Failed {
             return congestion;
         }
@@ -291,13 +299,21 @@ impl EcnSender {
             return false;
         }
 
-        // Only the ACK of a packet sent in the current test shows that the
-        // active path is ECN capable, and not an old path (RFC 9000 Appendix
-        // A.4).
+        // Only the ACK of a packet sent in the current test says something
+        // about the active path, and not an old path (RFC 9000 Appendix A.4).
         if matches!(self.state, State::Testing | State::Unknown) &&
             acked.largest_pkt_num >= self.test_start_pkt_num
         {
-            self.state = State::Capable;
+            self.testing_ce |= new_ce > 0;
+
+            // A path that sets CE on every packet is not capable, so wait for
+            // an ECT(0) packet that arrived unchanged. Until then, the CE
+            // marks may not mean congestion. Once the path is capable they
+            // do, so report the ones seen so far.
+            if new_ect0 > 0 {
+                self.state = State::Capable;
+                return self.testing_ce;
+            }
         }
 
         congestion
@@ -424,6 +440,65 @@ mod tests {
         assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
         assert!(sender.is_capable());
         assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
+    }
+
+    #[test]
+    fn path_that_marks_every_packet_ce_is_not_capable() {
+        let mut sender = EcnSender::new();
+
+        for i in 0..ECN_TESTING_PACKET_BUDGET {
+            assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
+
+            // The marks are not taken as congestion.
+            assert!(!sender.validate(APP, &counts(0, 0, i + 1), acked(1, i)));
+            assert!(!sender.is_capable());
+        }
+
+        assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
+    }
+
+    #[test]
+    fn ce_while_testing_is_reported_once_capable() {
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+        assert!(!sender.validate(APP, &counts(0, 0, 1), acked(1, 0)));
+
+        // The next packet keeps its mark, so the first CE mark was congestion.
+        send(&mut sender);
+        assert!(sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert!(sender.is_capable());
+
+        // It is only reported once.
+        send(&mut sender);
+        assert!(!sender.validate(APP, &counts(2, 0, 1), acked(1, 2)));
+    }
+
+    #[test]
+    fn ce_from_old_test_is_not_reported_after_restart() {
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+        assert!(!sender.validate(APP, &counts(0, 0, 1), acked(1, 0)));
+
+        sender.restart(1);
+        send(&mut sender);
+        assert!(!sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert!(sender.is_capable());
+    }
+
+    #[test]
+    fn unchecked_ce_is_congestion_only_once_capable() {
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+
+        // While testing, CE from an ACK that is not checked is not taken as
+        // congestion either.
+        assert!(!sender.set_baseline(APP, &counts(0, 0, 1)));
+
+        send(&mut sender);
+        assert!(!sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert!(sender.is_capable());
+
+        assert!(sender.set_baseline(APP, &counts(1, 0, 2)));
     }
 
     #[test]

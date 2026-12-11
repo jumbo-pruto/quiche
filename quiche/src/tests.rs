@@ -14881,6 +14881,81 @@ fn ecn_sender_stops_when_marks_are_cleared(
 }
 
 #[rstest]
+fn ecn_sender_stops_when_peer_sends_no_counts(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+
+    // The server doesn't use ECN, so its ACK frames carry no counts.
+    let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert!(pipe.client.ecn_sender.unwrap().is_failed());
+
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    let (_, info) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::NotEct);
+}
+
+#[rstest]
+fn ecn_sender_stops_when_every_packet_is_marked_ce(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+    config.set_initial_max_data(10_000);
+    config.set_initial_max_stream_data_bidi_remote(10_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    let initial_cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+
+    let mut marked = 0;
+
+    for _ in 0..20 {
+        if pipe.client.is_established() {
+            pipe.client.stream_send(4, b"hello", false).unwrap();
+        }
+
+        // There is nothing to send in some rounds of the handshake.
+        let mut flight =
+            test_utils::emit_flight(&mut pipe.client).unwrap_or_default();
+
+        // The network changes every ECT(0) into CE.
+        for (_, info) in &mut flight {
+            if info.ecn == EcnCodepoint::Ect0 {
+                info.ecn = EcnCodepoint::Ce;
+                marked += 1;
+            }
+        }
+
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let flight =
+            test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    }
+
+    assert!(pipe.client.is_established());
+
+    // Only the test packets were marked, and their CE marks were not taken as
+    // congestion.
+    assert_eq!(marked, 10);
+    assert!(!pipe.client.ecn_sender.unwrap().is_capable());
+
+    let cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+    assert!(cwnd >= initial_cwnd);
+
+    assert_eq!(pipe.client.stream_send(4, b"world", true), Ok(5));
+    let (_, info) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::NotEct);
+}
+
+#[rstest]
 fn ecn_ce_mark_reduces_cwnd(#[values("cubic", "reno")] cc_algorithm_name: &str) {
     let mut pipe = ecn_client_pipe(cc_algorithm_name);
 

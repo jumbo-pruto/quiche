@@ -3512,6 +3512,35 @@ mod tests {
         assert!(r.cwnd() < cwnd);
     }
 
+    #[rstest]
+    fn ecn_ce_before_capable_does_not_cut_cwnd(
+        #[values("cubic", "reno")] cc_algorithm_name: &str,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        assert_eq!(cfg.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+
+        let mut r = Recovery::new(&cfg);
+        let mut sender = crate::ecn::EcnSender::new();
+        let now = Instant::now();
+
+        ecn_send(&mut r, &mut sender, 0, 4, now);
+        let cwnd = r.cwnd();
+
+        // The third packet is acked first, marked CE, and then the first two,
+        // also marked CE, by an ACK that is not checked. The path is not
+        // capable yet, so the CE marks are not congestion.
+        ecn_ack(&mut r, &mut sender, 2..3, 0, 1, now);
+        ecn_ack(&mut r, &mut sender, 0..3, 0, 3, now);
+        assert!(!sender.is_capable());
+        assert!(r.cwnd() >= cwnd);
+
+        // The fourth packet keeps its mark: the path is capable, and the CE
+        // marks seen during the test are congestion.
+        ecn_ack(&mut r, &mut sender, 3..4, 1, 3, now);
+        assert!(sender.is_capable());
+        assert!(r.cwnd() < cwnd);
+    }
+
     #[test]
     fn ecn_ce_on_spurious_loss_is_not_rolled_back() {
         let cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();

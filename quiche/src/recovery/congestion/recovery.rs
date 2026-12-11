@@ -708,7 +708,7 @@ impl RecoveryOps for LegacyRecovery {
             // earlier one. Its counts become the baseline unchecked, or they
             // would look new at this path's next ACK. CE marks are only
             // congestion here for packets declared lost, as the others are
-            // not this path's.
+            // not this path's, and only once the path is ECN capable.
             if let Some(EcnAck { sender, counts }) = ecn {
                 let congestion = sender.set_baseline(epoch, counts);
 
@@ -760,7 +760,8 @@ impl RecoveryOps for LegacyRecovery {
         //
         // Only an ACK that raises the largest acked packet number is checked,
         // so that a reordered ACK can't fail the check (RFC 9000 Section
-        // 13.4.2.1). Its CE marks are still a congestion signal.
+        // 13.4.2.1). Its CE marks are still a congestion signal, once the path
+        // is ECN capable (RFC 9002 Section 7.1).
         if let Some(EcnAck { sender, counts }) = ecn {
             let new_ce = if Some(largest_acked_pkt_num) > largest_acked_before {
                 let mut ect0 = NewlyAckedEct0::default();
