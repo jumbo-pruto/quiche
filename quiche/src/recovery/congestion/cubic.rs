@@ -46,6 +46,7 @@ use super::CongestionEventCause;
 use crate::recovery::MINIMUM_WINDOW_PACKETS;
 
 pub(crate) static CUBIC: CongestionControlOps = CongestionControlOps {
+    supports_ecn: true,
     on_init,
     on_mtu_update: |_| {},
     on_packet_sent,
@@ -100,9 +101,6 @@ pub struct State {
 
     // Store cwnd increment during congestion avoidance.
     cwnd_inc: usize,
-
-    // What caused the current congestion event.
-    pub(super) last_event_cause: Option<CongestionEventCause>,
 
     // CUBIC state checkpoint preceding the last congestion event.
     prior: PriorState,
@@ -241,12 +239,7 @@ fn on_packet_acked(
     // If recovery ends after fewer than
     // `cwnd / mss * ROLLBACK_THRESHOLD_PERCENT` packets, treat the congestion
     // event as spurious and restore the previous state.
-    //
-    // A cut caused by a CE mark is not undone: the mark is a real congestion
-    // signal, not a guess like a lost packet.
-    if r.congestion_recovery_start_time.is_some() &&
-        r.cubic_state.last_event_cause == Some(CongestionEventCause::Loss)
-    {
+    if r.congestion_recovery_start_time.is_some() {
         let new_lost = r.lost_count - r.cubic_state.prior.lost_count;
 
         let rollback_threshold = (r.congestion_window / r.max_datagram_size) *
@@ -365,7 +358,7 @@ fn on_packet_acked(
 
 fn congestion_event(
     r: &mut Congestion, bytes_in_flight: usize, _lost_bytes: usize,
-    time_sent: Instant, cause: CongestionEventCause, now: Instant,
+    time_sent: Instant, now: Instant,
 ) {
     let in_congestion_recovery = r.in_congestion_recovery(time_sent);
 
@@ -373,7 +366,6 @@ fn congestion_event(
     // start of the previous congestion recovery period.
     if !in_congestion_recovery {
         r.congestion_recovery_start_time = Some(now);
-        r.cubic_state.last_event_cause = Some(cause);
 
         // Fast convergence
         if (r.congestion_window as f64) < r.cubic_state.w_max {
@@ -417,10 +409,16 @@ fn checkpoint(r: &mut Congestion) {
     r.cubic_state.prior.k = r.cubic_state.k;
     r.cubic_state.prior.epoch_start = r.congestion_recovery_start_time;
     r.cubic_state.prior.lost_count = r.lost_count;
-    r.cubic_state.prior.last_event_cause = r.cubic_state.last_event_cause;
+    r.cubic_state.prior.last_event_cause = r.last_event_cause;
 }
 
 fn rollback(r: &mut Congestion) -> bool {
+    // A cut caused by a CE mark is not undone: the mark is a real congestion
+    // signal, not a guess like a lost packet.
+    if r.last_event_cause == Some(CongestionEventCause::Ecn) {
+        return false;
+    }
+
     // Don't go back to slow start.
     if r.cubic_state.prior.congestion_window < r.cubic_state.prior.ssthresh {
         return false;
@@ -435,7 +433,7 @@ fn rollback(r: &mut Congestion) -> bool {
     r.cubic_state.w_max = r.cubic_state.prior.w_max;
     r.cubic_state.k = r.cubic_state.prior.k;
     r.congestion_recovery_start_time = r.cubic_state.prior.epoch_start;
-    r.cubic_state.last_event_cause = r.cubic_state.prior.last_event_cause;
+    r.last_event_cause = r.cubic_state.prior.last_event_cause;
 
     true
 }
@@ -1087,5 +1085,55 @@ mod tests {
             sender.cubic_state.last_sent_time, last_sent_before,
             "last_sent_time must not update on zero-byte send",
         );
+    }
+
+    #[test]
+    fn ce_during_loss_recovery_is_not_rolled_back() {
+        let mut sender = test_sender();
+        let size = sender.max_datagram_size;
+
+        for _ in 0..sender.initial_congestion_window_packets {
+            sender.send_packet(size);
+        }
+        sender.lose_n_packets(1, size, None);
+
+        let rtt = Duration::from_millis(100);
+        sender.update_rtt(rtt);
+
+        let acked = |t| Acked {
+            pkt_num: 0,
+            time_sent: t,
+            size,
+            delivered: 0,
+            delivered_time: t,
+            first_sent_time: t,
+            is_app_limited: false,
+            rtt: Duration::ZERO,
+            ecn: crate::EcnCodepoint::NotEct,
+        };
+
+        // Leave the slow start recovery period.
+        let t = sender.time + rtt;
+        sender.inject_ack(acked(t), t + Duration::from_millis(5));
+        sender.advance_time(rtt);
+
+        // A loss starts a recovery period.
+        sender.lose_n_packets(1, size, Some(sender.time));
+        let cwnd_after_cut = sender.congestion_window();
+        assert_eq!(sender.last_event_cause, Some(CongestionEventCause::Loss));
+
+        // A CE mark for a packet sent before the cut is in the same recovery
+        // period: no new cut, but the period is now caused by CE.
+        sender.ce_event(size);
+        assert_eq!(sender.congestion_window(), cwnd_after_cut);
+        assert_eq!(sender.last_event_cause, Some(CongestionEventCause::Ecn));
+
+        // Recovery ends after a single loss, which would make the cut look
+        // spurious. The CE mark confirms the congestion, so the cut stays.
+        sender.advance_time(rtt + Duration::from_millis(5));
+        let t = sender.time + rtt;
+        sender.inject_ack(acked(t), t + Duration::from_millis(5));
+
+        assert_eq!(sender.congestion_window(), cwnd_after_cut);
     }
 }

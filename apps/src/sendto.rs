@@ -50,7 +50,7 @@ pub fn detect_gso(_socket: &mio::net::UdpSocket, _segment_size: usize) -> bool {
 #[cfg(target_os = "linux")]
 fn send_to_gso_pacing(
     socket: &mio::net::UdpSocket, buf: &[u8], send_info: &quiche::SendInfo,
-    segment_size: usize, ecn: quiche::EcnCodepoint,
+    segment_size: usize,
 ) -> io::Result<usize> {
     use nix::sys::socket::sendmsg;
     use nix::sys::socket::ControlMessage;
@@ -72,16 +72,12 @@ fn send_to_gso_pacing(
     let cmsg_txtime = ControlMessage::TxTime(&send_time);
 
     // ECN option, only added when the packets are marked.
-    let tos = ecn as u8;
+    let tos = send_info.ecn as u8;
     let tclass = tos as i32;
-    let cmsg_ecn = if send_info.to.is_ipv4() {
-        ControlMessage::Ipv4Tos(&tos)
-    } else {
-        ControlMessage::Ipv6TClass(&tclass)
-    };
+    let cmsg_ecn = ecn_cmsg(&send_info.to, &tos, &tclass);
 
     let cmsgs = [cmsg_gso, cmsg_txtime, cmsg_ecn];
-    let len = if ecn == quiche::EcnCodepoint::NotEct {
+    let len = if send_info.ecn == quiche::EcnCodepoint::NotEct {
         2
     } else {
         3
@@ -97,7 +93,7 @@ fn send_to_gso_pacing(
 #[cfg(not(target_os = "linux"))]
 fn send_to_gso_pacing(
     _socket: &mio::net::UdpSocket, _buf: &[u8], _send_info: &quiche::SendInfo,
-    _segment_size: usize, _ecn: quiche::EcnCodepoint,
+    _segment_size: usize,
 ) -> io::Result<usize> {
     panic!("send_to_gso() should not be called on non-linux platforms");
 }
@@ -105,14 +101,14 @@ fn send_to_gso_pacing(
 /// A wrapper function of send_to().
 ///
 /// When GSO and SO_TXTIME are enabled, send packets using send_to_gso().
-/// Else, send packets using send_one(). All packets get the same ECN mark.
+/// Else, send packets using send_one(). All packets get the ECN mark of
+/// `send_info`.
 pub fn send_to(
     socket: &mio::net::UdpSocket, buf: &[u8], send_info: &quiche::SendInfo,
     segment_size: usize, pacing: bool, enable_gso: bool,
-    ecn: quiche::EcnCodepoint,
 ) -> io::Result<usize> {
     if pacing && enable_gso {
-        match send_to_gso_pacing(socket, buf, send_info, segment_size, ecn) {
+        match send_to_gso_pacing(socket, buf, send_info, segment_size) {
             Ok(v) => {
                 return Ok(v);
             },
@@ -130,8 +126,12 @@ pub fn send_to(
         let pkt_len = cmp::min(left, segment_size);
 
         {
-            let v =
-                send_one(socket, &buf[off..off + pkt_len], send_info.to, ecn)?;
+            let v = send_one(
+                socket,
+                &buf[off..off + pkt_len],
+                send_info.to,
+                send_info.ecn,
+            )?;
             written += v;
         }
 
@@ -142,6 +142,29 @@ pub fn send_to(
     Ok(written)
 }
 
+/// The control message that sets the ECN bits of a datagram sent to `to`.
+///
+/// On a dual-stack IPv6 socket, IPv4 peers have IPv4-mapped addresses, and
+/// their datagrams are sent as IPv4, which ignores `IPV6_TCLASS`. They need
+/// `IP_TOS` instead.
+#[cfg(target_os = "linux")]
+fn ecn_cmsg<'a>(
+    to: &SocketAddr, tos: &'a u8, tclass: &'a i32,
+) -> nix::sys::socket::ControlMessage<'a> {
+    use nix::sys::socket::ControlMessage;
+
+    let is_ipv4 = match to {
+        SocketAddr::V4(_) => true,
+        SocketAddr::V6(addr) => addr.ip().to_ipv4_mapped().is_some(),
+    };
+
+    if is_ipv4 {
+        ControlMessage::Ipv4Tos(tos)
+    } else {
+        ControlMessage::Ipv6TClass(tclass)
+    }
+}
+
 /// Sends one datagram with the given ECN mark.
 #[cfg(target_os = "linux")]
 pub fn send_one(
@@ -149,7 +172,6 @@ pub fn send_one(
     ecn: quiche::EcnCodepoint,
 ) -> io::Result<usize> {
     use nix::sys::socket::sendmsg;
-    use nix::sys::socket::ControlMessage;
     use nix::sys::socket::MsgFlags;
     use nix::sys::socket::SockaddrStorage;
     use std::io::IoSlice;
@@ -164,11 +186,7 @@ pub fn send_one(
 
     let tos = ecn as u8;
     let tclass = tos as i32;
-    let cmsg_ecn = if to.is_ipv4() {
-        ControlMessage::Ipv4Tos(&tos)
-    } else {
-        ControlMessage::Ipv6TClass(&tclass)
-    };
+    let cmsg_ecn = ecn_cmsg(&to, &tos, &tclass);
 
     sendmsg(
         socket.as_raw_fd(),
@@ -206,17 +224,23 @@ pub fn enable_ecn_reporting(socket: &mio::net::UdpSocket) {
 pub fn enable_ecn_reporting(_socket: &mio::net::UdpSocket) {}
 
 /// Same as socket.recv_from(), and also returns the ECN bits of the
-/// datagram. They are `None` unless enable_ecn_reporting() was called.
+/// datagram, if `ecn` is set and enable_ecn_reporting() was called. Else
+/// they are Not-ECT.
 #[cfg(target_os = "linux")]
-pub fn recv_from_with_ecn(
-    socket: &mio::net::UdpSocket, buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, Option<quiche::EcnCodepoint>)> {
+pub fn recv_from(
+    socket: &mio::net::UdpSocket, buf: &mut [u8], ecn: bool,
+) -> io::Result<(usize, SocketAddr, quiche::EcnCodepoint)> {
     use nix::sys::socket::recvmsg;
     use nix::sys::socket::ControlMessageOwned;
     use nix::sys::socket::MsgFlags;
     use nix::sys::socket::SockaddrStorage;
     use std::io::IoSliceMut;
     use std::os::unix::io::AsRawFd;
+
+    if !ecn {
+        let (len, from) = socket.recv_from(buf)?;
+        return Ok((len, from, quiche::EcnCodepoint::NotEct));
+    }
 
     let mut iov = [IoSliceMut::new(buf)];
     let mut cmsg_buf = nix::cmsg_space!(i32);
@@ -238,8 +262,8 @@ pub fn recv_from_with_ecn(
         })
         .ok_or_else(|| io::Error::other("no source address"))?;
 
-    // Only the two lowest bits of the TOS byte are the ECN bits.
-    // A cut-off control message means the ECN bits are not known.
+    // Without the control message, the ECN bits are not known and left as
+    // Not-ECT.
     let tos = msg.cmsgs().ok().and_then(|mut cmsgs| {
         cmsgs.find_map(|c| match c {
             ControlMessageOwned::Ipv4Tos(tos) => Some(tos),
@@ -248,23 +272,18 @@ pub fn recv_from_with_ecn(
         })
     });
 
-    let ecn = tos.map(|tos| match tos & 0x03 {
-        0 => quiche::EcnCodepoint::NotEct,
-        1 => quiche::EcnCodepoint::Ect1,
-        2 => quiche::EcnCodepoint::Ect0,
-        _ => quiche::EcnCodepoint::Ce,
-    });
+    let ecn = quiche::EcnCodepoint::from_tos(tos.unwrap_or(0));
 
     Ok((msg.bytes, from, ecn))
 }
 
-/// For non-Linux, the ECN bits are not known.
+/// For non-Linux, the ECN bits are not known and left as Not-ECT.
 #[cfg(not(target_os = "linux"))]
-pub fn recv_from_with_ecn(
-    socket: &mio::net::UdpSocket, buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, Option<quiche::EcnCodepoint>)> {
+pub fn recv_from(
+    socket: &mio::net::UdpSocket, buf: &mut [u8], _ecn: bool,
+) -> io::Result<(usize, SocketAddr, quiche::EcnCodepoint)> {
     let (len, from) = socket.recv_from(buf)?;
-    Ok((len, from, None))
+    Ok((len, from, quiche::EcnCodepoint::NotEct))
 }
 
 #[cfg(target_os = "linux")]

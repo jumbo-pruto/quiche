@@ -116,6 +116,10 @@ pub struct Congestion {
 
     pub(crate) congestion_recovery_start_time: Option<Instant>,
 
+    /// What caused the current recovery period. A period that a CE mark
+    /// started or confirmed is never rolled back.
+    pub(crate) last_event_cause: Option<CongestionEventCause>,
+
     pub(crate) app_limited: bool,
 
     pub(crate) delivery_rate: delivery_rate::Rate,
@@ -149,6 +153,8 @@ impl Congestion {
             bytes_acked_ca: 0,
 
             congestion_recovery_start_time: None,
+
+            last_event_cause: None,
 
             cc_ops: recovery_config.cc_algorithm.into(),
 
@@ -192,11 +198,32 @@ impl Congestion {
         }
     }
 
-    /// What caused the current congestion event, if any. Only set by CUBIC.
-    pub(crate) fn last_congestion_event_cause(
-        &self,
-    ) -> Option<CongestionEventCause> {
-        self.cubic_state.last_event_cause
+    /// Reduces the congestion window for a lost packet or a CE mark. The
+    /// packet was sent at `time_sent`; nothing changes if it was sent before
+    /// the current recovery period started.
+    pub(crate) fn on_congestion_event(
+        &mut self, bytes_in_flight: usize, lost_bytes: usize, time_sent: Instant,
+        cause: CongestionEventCause, now: Instant,
+    ) {
+        let new_period = !self.in_congestion_recovery(time_sent);
+
+        if new_period {
+            (self.cc_ops.checkpoint)(self);
+        }
+
+        (self.cc_ops.congestion_event)(
+            self,
+            bytes_in_flight,
+            lost_bytes,
+            time_sent,
+            now,
+        );
+
+        // A CE mark confirms the congestion, so a period it falls in must not
+        // be rolled back, even if a loss started it.
+        if new_period || cause == CongestionEventCause::Ecn {
+            self.last_event_cause = Some(cause);
+        }
     }
 
     /// The most recent data delivery rate estimate.
@@ -269,6 +296,10 @@ impl Congestion {
 }
 
 pub(crate) struct CongestionControlOps {
+    /// Whether the algorithm responds to ECN CE marks, so that packets may be
+    /// marked (RFC 9002 Section 7.1).
+    pub supports_ecn: bool,
+
     pub on_init: fn(r: &mut Congestion),
 
     /// Updates controller state after the packet-size limit changes.
@@ -294,7 +325,6 @@ pub(crate) struct CongestionControlOps {
         bytes_in_flight: usize,
         lost_bytes: usize,
         time_sent: Instant,
-        cause: CongestionEventCause,
         now: Instant,
     ),
 
@@ -313,6 +343,7 @@ pub(crate) struct CongestionControlOps {
 
 #[cfg(feature = "congestion_window_unchecked_available")]
 static CONGESTION_WINDOW_UNCHECKED: CongestionControlOps = CongestionControlOps {
+    supports_ecn: false,
     on_init: reset_unchecked_congestion_window,
     on_mtu_update: reset_unchecked_congestion_window,
     on_packet_sent: |congestion, _, _, _| {
@@ -321,7 +352,7 @@ static CONGESTION_WINDOW_UNCHECKED: CongestionControlOps = CongestionControlOps 
     on_packets_acked: |congestion, _, _, _, _| {
         reset_unchecked_congestion_window(congestion)
     },
-    congestion_event: |congestion, _, _, _, _, _| {
+    congestion_event: |congestion, _, _, _, _| {
         reset_unchecked_congestion_window(congestion)
     },
     checkpoint: reset_unchecked_congestion_window,
@@ -412,7 +443,6 @@ mod tests {
                     1_200,
                     1_200,
                     packet.time_sent,
-                    CongestionEventCause::Loss,
                     now,
                 );
             },

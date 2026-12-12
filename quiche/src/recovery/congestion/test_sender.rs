@@ -162,12 +162,7 @@ impl TestSender {
             unacked.time_sent = time;
         }
 
-        if !self.cc.in_congestion_recovery(unacked.time_sent) {
-            (self.cc.cc_ops.checkpoint)(&mut self.cc);
-        }
-
-        (self.cc_ops.congestion_event)(
-            &mut self.cc,
+        self.cc.on_congestion_event(
             self.bytes_in_flight,
             n * bytes,
             unacked.time_sent,
@@ -184,12 +179,7 @@ impl TestSender {
         let unacked = self.sent_packets.pop_front().unwrap();
         self.next_ack += 1;
 
-        if !self.cc.in_congestion_recovery(unacked.time_sent) {
-            (self.cc.cc_ops.checkpoint)(&mut self.cc);
-        }
-
-        (self.cc_ops.congestion_event)(
-            &mut self.cc,
+        self.cc.on_congestion_event(
             self.bytes_in_flight,
             0,
             unacked.time_sent,

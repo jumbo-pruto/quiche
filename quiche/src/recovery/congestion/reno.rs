@@ -40,6 +40,7 @@ use crate::recovery::LOSS_REDUCTION_FACTOR;
 use crate::recovery::MINIMUM_WINDOW_PACKETS;
 
 pub(crate) static RENO: CongestionControlOps = CongestionControlOps {
+    supports_ecn: true,
     on_init,
     on_mtu_update: |_| {},
     on_packet_sent,
@@ -108,7 +109,7 @@ fn on_packet_acked(
 
 fn congestion_event(
     r: &mut Congestion, _bytes_in_flight: usize, _lost_bytes: usize,
-    time_sent: Instant, _cause: super::CongestionEventCause, now: Instant,
+    time_sent: Instant, now: Instant,
 ) {
     // Start a new congestion event if packet was sent after the
     // start of the previous congestion recovery period.

@@ -200,7 +200,8 @@ impl Args for CommonArgs {
             .parse::<u64>()
             .unwrap();
 
-        let enable_ecn = args.get_bool("--ecn");
+        // The apps can only set and read the marks on Linux.
+        let enable_ecn = args.get_bool("--ecn") && cfg!(target_os = "linux");
 
         CommonArgs {
             alpns,
