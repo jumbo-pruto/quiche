@@ -56,10 +56,15 @@ const ECN_TESTING_PACKET_BUDGET: u64 = 10;
 /// Number of PTOs after which testing stops, even if fewer than
 /// `ECN_TESTING_PACKET_BUDGET` datagrams were marked (RFC 9000 Appendix A.4).
 /// If the path drops marked packets, no ACK arrives and only PTOs fire, so
-/// this bounds how long such a path is tested. The same budget applies during
-/// the handshake, so that one lost flight doesn't turn ECN off on a path that
-/// supports it.
+/// this bounds how long such a path is tested.
 const ECN_TESTING_PTO_BUDGET: u32 = 3;
+
+/// Same as `ECN_TESTING_PTO_BUDGET`, until the handshake is confirmed. If the
+/// path drops marked packets, each PTO delays the handshake: the first one
+/// already takes about a second with the default initial RTT. A test stopped
+/// by this budget runs again once the handshake is confirmed, so that one
+/// lost flight doesn't turn ECN off on a path that supports it.
+const ECN_HANDSHAKE_TESTING_PTO_BUDGET: u32 = 1;
 
 /// Number of PTOs in a row, with nothing acked, after which a capable path
 /// stops marking. If the path started to drop marked packets, the PTO probes
@@ -112,6 +117,9 @@ pub(crate) struct EcnSender {
     /// current test, before the path was capable.
     testing_ce: Option<Instant>,
 
+    /// Whether the handshake is confirmed.
+    handshake_confirmed: bool,
+
     /// Packets sent with ECT(0), for each packet number space.
     sent_ect0: [u64; Epoch::count()],
 
@@ -139,6 +147,7 @@ impl EcnSender {
             testing_ptos: 0,
             test_start_pkt_num: 0,
             testing_ce: None,
+            handshake_confirmed: false,
             sent_ect0: [0; Epoch::count()],
             acked: Default::default(),
         }
@@ -157,6 +166,24 @@ impl EcnSender {
         self.testing_ptos = 0;
         self.test_start_pkt_num = next_pkt_num;
         self.testing_ce = None;
+    }
+
+    /// Records that the handshake is confirmed (state change).
+    ///
+    /// If the test stopped at a PTO during the handshake, a lost flight may
+    /// have stopped it on a path that supports ECN. Test once more, with 1-RTT
+    /// packets that can't delay the handshake (RFC 9000 Section 13.4.2 allows
+    /// to validate again later).
+    pub(crate) fn on_handshake_confirmed(&mut self, next_pkt_num: u64) {
+        if self.handshake_confirmed {
+            return;
+        }
+
+        self.handshake_confirmed = true;
+
+        if self.state == State::Unknown && self.testing_ptos > 0 {
+            self.restart(next_pkt_num);
+        }
     }
 
     /// Returns the codepoint for the next datagram on the active path (no
@@ -194,7 +221,8 @@ impl EcnSender {
     /// acked.
     ///
     /// While testing, no marked packet of the test has been acked yet. After
-    /// `ECN_TESTING_PTO_BUDGET` PTOs, stop marking, in case the path drops
+    /// `ECN_TESTING_PTO_BUDGET` PTOs, or `ECN_HANDSHAKE_TESTING_PTO_BUDGET`
+    /// before the handshake is confirmed, stop marking, in case the path drops
     /// marked packets.
     ///
     /// While capable, after `ECN_CAPABLE_PTO_LIMIT` PTOs in a row, the path
@@ -207,7 +235,13 @@ impl EcnSender {
             State::Testing => {
                 self.testing_ptos += 1;
 
-                if self.testing_ptos >= ECN_TESTING_PTO_BUDGET {
+                let budget = if self.handshake_confirmed {
+                    ECN_TESTING_PTO_BUDGET
+                } else {
+                    ECN_HANDSHAKE_TESTING_PTO_BUDGET
+                };
+
+                if self.testing_ptos >= budget {
                     self.state = State::Unknown;
                 }
             },
@@ -390,6 +424,7 @@ mod tests {
     #[test]
     fn marks_only_until_pto_budget() {
         let mut sender = EcnSender::new();
+        sender.on_handshake_confirmed(0);
         send(&mut sender);
 
         for pto_count in 1..ECN_TESTING_PTO_BUDGET {
@@ -406,6 +441,70 @@ mod tests {
             .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
             .is_none());
         assert!(sender.is_capable());
+    }
+
+    #[test]
+    fn marks_only_until_first_pto_in_handshake_then_tests_again() {
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+
+        sender.on_pto(1);
+        assert_eq!(sender.state, State::Unknown);
+        assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
+
+        // Once the handshake is confirmed, the path is tested again, with the
+        // full PTO budget.
+        sender.on_handshake_confirmed(2);
+        assert!(sender.is_testing());
+
+        for pto_count in 1..ECN_TESTING_PTO_BUDGET {
+            sender.on_pto(pto_count);
+            assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
+        }
+
+        sender.on_pto(ECN_TESTING_PTO_BUDGET);
+        assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
+
+        // Only once.
+        sender.on_handshake_confirmed(10);
+        assert_eq!(sender.state, State::Unknown);
+    }
+
+    #[test]
+    fn handshake_confirmed_tests_again_only_after_a_pto() {
+        // Still testing: nothing changes.
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+        sender.on_handshake_confirmed(1);
+        assert!(sender.is_testing());
+        assert_eq!(sender.test_start_pkt_num, 0);
+
+        // All test packets sent, waiting for their ACKs.
+        let mut sender = EcnSender::new();
+        for _ in 0..ECN_TESTING_PACKET_BUDGET {
+            send(&mut sender);
+        }
+        sender.on_handshake_confirmed(10);
+        assert_eq!(sender.state, State::Unknown);
+
+        // Capable.
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
+        sender.on_handshake_confirmed(1);
+        assert!(sender.is_capable());
+
+        // Failed: the path changed the marks.
+        let mut sender = EcnSender::new();
+        send(&mut sender);
+        assert!(sender
+            .validate(APP, &counts(0, 1, 0), acked(1, 0), now())
+            .is_none());
+        sender.on_pto(1);
+        sender.on_handshake_confirmed(1);
+        assert!(sender.is_failed());
     }
 
     #[test]

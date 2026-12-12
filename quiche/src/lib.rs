@@ -8531,6 +8531,10 @@ impl<F: BufFactory> Connection<F> {
             if self.is_server {
                 self.handshake_confirmed = true;
 
+                if let Some(sender) = self.ecn_sender.as_mut() {
+                    sender.on_handshake_confirmed(self.next_pkt_num);
+                }
+
                 self.drop_epoch_state(packet::Epoch::Handshake, now);
             }
 
@@ -9280,6 +9284,10 @@ impl<F: BufFactory> Connection<F> {
                 self.peer_verified_initial_address = true;
 
                 self.handshake_confirmed = true;
+
+                if let Some(sender) = self.ecn_sender.as_mut() {
+                    sender.on_handshake_confirmed(self.next_pkt_num);
+                }
 
                 // Once the handshake is confirmed, we can drop Handshake keys.
                 self.drop_epoch_state(packet::Epoch::Handshake, now);

@@ -15129,7 +15129,7 @@ fn drop_marked_client_dgrams(
 }
 
 #[test]
-fn ecn_dropped_marks_stop_testing_after_three_ptos_in_handshake() {
+fn ecn_dropped_marks_stop_testing_after_one_pto_in_handshake() {
     let mut buf = [0; 65535];
 
     let mut config = test_utils::Pipe::default_config("cubic").unwrap();
@@ -15138,17 +15138,48 @@ fn ecn_dropped_marks_stop_testing_after_three_ptos_in_handshake() {
 
     let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
 
-    // During the handshake, testing stops after three PTOs, before 10 marked
-    // packets are sent.
+    // During the handshake, testing must stop after the first PTO, not after
+    // 10 marked packets.
     let (len, ptos) = drop_marked_client_dgrams(&mut pipe, &mut buf);
-    assert_eq!(ptos, 3);
+    assert_eq!(ptos, 1);
 
     // The unmarked datagram gets through and the handshake completes.
     assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
 
-    while !pipe.client.is_established() || !pipe.server.is_established() {
-        pipe.advance().unwrap();
+    // The path still drops marked packets.
+    for _ in 0..10 {
+        if pipe.client.handshake_confirmed && pipe.server.is_established() {
+            break;
+        }
+
+        let flight = test_utils::emit_flight(&mut pipe.client)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, info)| info.ecn != EcnCodepoint::Ect0)
+            .collect();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let flight =
+            test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
     }
+
+    // Once the handshake is confirmed, the client tests the path again.
+    assert!(pipe.client.handshake_confirmed);
+    assert!(pipe.client.ecn_sender.unwrap().is_testing());
+
+    // That test stops too, after three PTOs.
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    let (len, ptos) = drop_marked_client_dgrams(&mut pipe, &mut buf);
+    assert_eq!(ptos, 3);
+
+    // The data lost with the marked packets arrives unmarked.
+    assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let mut b = [0; 5];
+    assert_eq!(pipe.server.stream_recv(4, &mut b), Ok((5, true)));
+    assert_eq!(&b, b"hello");
 }
 
 #[test]
@@ -15169,7 +15200,8 @@ fn ecn_one_lost_handshake_flight_keeps_ecn() {
     std::thread::sleep(timer + Duration::from_millis(1));
     pipe.client.on_timeout();
 
-    // The marked probe gets through: the path is ECN capable.
+    // Testing stopped at the PTO. Once the handshake is confirmed, the path is
+    // tested again, and it is ECN capable.
     assert_eq!(pipe.handshake(), Ok(()));
     assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
     assert_eq!(pipe.advance(), Ok(()));
