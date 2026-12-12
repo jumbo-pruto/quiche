@@ -28,11 +28,13 @@ use std::str::FromStr;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::ecn::EcnAck;
 use crate::frame;
 use crate::packet;
 use crate::ranges::RangeSet;
 pub(crate) use crate::recovery::bandwidth::Bandwidth;
 use crate::Config;
+use crate::EcnCodepoint;
 use crate::Result;
 
 #[cfg(feature = "qlog")]
@@ -226,11 +228,17 @@ pub trait RecoveryOps {
     );
     fn get_packet_send_time(&self, now: Instant) -> Instant;
 
+    /// Processes an ACK frame.
+    ///
+    /// `ecn` is set on the active path: its ECN counts are checked against
+    /// the ECT(0) packets the frame newly acks, and a new CE mark reduces the
+    /// congestion window, before losses are detected and the window grows
+    /// (RFC 9002 Appendix A.7).
     #[allow(clippy::too_many_arguments)]
     fn on_ack_received(
         &mut self, ranges: &RangeSet, ack_delay: u64, epoch: packet::Epoch,
         handshake_status: HandshakeStatus, now: Instant, skip_pn: Option<u64>,
-        trace_id: &str,
+        ecn: Option<EcnAck<'_>>, trace_id: &str,
     ) -> Result<OnAckReceivedOutcome>;
 
     fn on_loss_detection_timeout(
@@ -297,8 +305,12 @@ pub trait RecoveryOps {
     #[cfg(test)]
     fn pacing_rate(&self) -> u64;
 
-    #[cfg(test)]
+    /// Number of PTOs that fired since the last acknowledgment.
     fn pto_count(&self) -> u32;
+
+    /// Whether the congestion controller responds to ECN-CE marks. Packets
+    /// are only marked ECT on a path whose recovery does.
+    fn supports_ecn(&self) -> bool;
 
     // This value might be `None` when the `enable_relaxed_loss_threshold`
     // experiment is enabled for gcongestion.
@@ -472,6 +484,9 @@ pub struct Sent {
     pub has_data: bool,
 
     pub is_pmtud_probe: bool,
+
+    /// The ECN codepoint the packet was sent with.
+    pub ecn: EcnCodepoint,
 }
 
 impl std::fmt::Debug for Sent {
@@ -486,7 +501,8 @@ impl std::fmt::Debug for Sent {
         write!(f, "tx_in_flight={} ", self.tx_in_flight)?;
         write!(f, "lost={} ", self.lost)?;
         write!(f, "has_data={} ", self.has_data)?;
-        write!(f, "is_pmtud_probe={}", self.is_pmtud_probe)?;
+        write!(f, "is_pmtud_probe={} ", self.is_pmtud_probe)?;
+        write!(f, "ecn={:?}", self.ecn)?;
 
         Ok(())
     }
@@ -1072,6 +1088,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now + Duration::from_millis(100),
                 None,
+                None,
                 "",
             )
             .expect("acknowledge outstanding packets");
@@ -1163,6 +1180,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1194,6 +1212,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1225,6 +1244,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1255,6 +1275,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1282,6 +1303,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -1325,6 +1347,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1355,6 +1378,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1383,6 +1407,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -1454,6 +1479,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1484,6 +1510,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1514,6 +1541,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1544,6 +1572,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -1572,6 +1601,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -1675,6 +1705,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -1709,6 +1740,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -1830,6 +1862,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -1856,6 +1889,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -1888,6 +1922,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -1916,6 +1951,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2005,6 +2041,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2032,6 +2069,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2072,6 +2110,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2103,6 +2142,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2165,6 +2205,7 @@ mod tests {
                 lost: 0,
                 has_data: true,
                 is_pmtud_probe: false,
+                ecn: EcnCodepoint::NotEct,
             };
 
             r.on_packet_sent(
@@ -2205,6 +2246,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2243,6 +2285,7 @@ mod tests {
             lost: 0,
             has_data: true,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -2283,6 +2326,7 @@ mod tests {
             lost: 0,
             has_data: true,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -2315,6 +2359,7 @@ mod tests {
             lost: 0,
             has_data: true,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -2375,6 +2420,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2403,6 +2449,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2445,6 +2492,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2554,6 +2602,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2617,6 +2666,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2644,6 +2694,7 @@ mod tests {
                 epoch,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2694,6 +2745,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -2726,6 +2778,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: true,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -2755,6 +2808,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -2782,6 +2836,7 @@ mod tests {
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
+                None,
                 None,
                 "",
             )
@@ -2872,6 +2927,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now + interval,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -2961,6 +3017,7 @@ mod tests {
                 HandshakeStatus::default(),
                 now,
                 None,
+                None,
                 "",
             )
             .unwrap(),
@@ -3019,6 +3076,7 @@ mod tests {
                     packet::Epoch::Application,
                     HandshakeStatus::default(),
                     now,
+                    None,
                     None,
                     "",
                 )
@@ -3089,6 +3147,7 @@ mod tests {
             lost: 0,
             has_data: false,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
         r.on_packet_sent(
             p_initial,
@@ -3120,6 +3179,7 @@ mod tests {
             lost: 0,
             has_data: true,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
         r.on_packet_sent(
             p_app,
@@ -3140,6 +3200,7 @@ mod tests {
             packet::Epoch::Initial,
             handshake_status,
             now,
+            None,
             None,
             "",
         )
@@ -3188,6 +3249,7 @@ mod tests {
             lost: 0,
             has_data: true,
             is_pmtud_probe: false,
+            ecn: EcnCodepoint::NotEct,
         };
 
         r.on_packet_sent(
@@ -3367,6 +3429,146 @@ mod tests {
             final_lost_count, 0,
             "No packets should be marked as lost - PTO only retransmits"
         );
+    }
+
+    /// Sends `count` ECT(0) packets, numbered from `first`.
+    fn ecn_send(
+        r: &mut Recovery, sender: &mut crate::ecn::EcnSender, first: u64,
+        count: u64, now: Instant,
+    ) {
+        let epoch = packet::Epoch::Application;
+
+        for i in first..first + count {
+            let mut p = test_utils::helper_packet_sent(i, now, 1000);
+            p.ecn = EcnCodepoint::Ect0;
+            sender.on_packet_sent(epoch, EcnCodepoint::Ect0);
+            r.on_packet_sent(p, epoch, HandshakeStatus::default(), now, "");
+        }
+    }
+
+    /// Receives an ACK of `pkts` with the given ECN counts.
+    fn ecn_ack(
+        r: &mut Recovery, sender: &mut crate::ecn::EcnSender,
+        pkts: std::ops::Range<u64>, ect0_count: u64, ecn_ce_count: u64,
+        now: Instant,
+    ) {
+        let mut acked = RangeSet::default();
+        acked.insert(pkts);
+
+        let counts = frame::EcnCounts {
+            ect0_count,
+            ect1_count: 0,
+            ecn_ce_count,
+        };
+        let ecn = EcnAck {
+            sender,
+            counts: &counts,
+        };
+
+        let (epoch, hs) =
+            (packet::Epoch::Application, HandshakeStatus::default());
+        r.on_ack_received(&acked, 0, epoch, hs, now, None, Some(ecn), "")
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::reno("reno", true)]
+    #[case::cubic("cubic", true)]
+    #[case::bbr2_gcongestion("bbr2_gcongestion", false)]
+    #[cfg_attr(
+        feature = "congestion_window_unchecked_available",
+        case::congestion_window_unchecked("congestion_window_unchecked", false)
+    )]
+    fn ecn_only_with_ce_response(
+        #[case] cc_algorithm_name: &str, #[case] supports_ecn: bool,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        assert_eq!(cfg.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+
+        assert_eq!(Recovery::new(&cfg).supports_ecn(), supports_ecn);
+    }
+
+    #[rstest]
+    fn ecn_reordered_ack_ce_cuts_cwnd(
+        #[values("cubic", "reno")] cc_algorithm_name: &str,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        assert_eq!(cfg.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+
+        let mut r = Recovery::new(&cfg);
+        let mut sender = crate::ecn::EcnSender::new();
+        let now = Instant::now();
+
+        ecn_send(&mut r, &mut sender, 0, 3, now);
+
+        // The third packet is acked first.
+        ecn_ack(&mut r, &mut sender, 2..3, 1, 0, now);
+        let cwnd = r.cwnd();
+
+        // The first two are acked late, one of them marked CE. That ACK does
+        // not raise the largest acked packet, so it is not checked, but the CE
+        // mark is still congestion.
+        ecn_ack(&mut r, &mut sender, 0..3, 2, 1, now);
+        assert!(r.cwnd() < cwnd);
+    }
+
+    #[rstest]
+    fn ecn_ce_before_capable_does_not_cut_cwnd(
+        #[values("cubic", "reno")] cc_algorithm_name: &str,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        assert_eq!(cfg.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+
+        let mut r = Recovery::new(&cfg);
+        let mut sender = crate::ecn::EcnSender::new();
+        let now = Instant::now();
+
+        ecn_send(&mut r, &mut sender, 0, 4, now);
+        let cwnd = r.cwnd();
+
+        // The third packet is acked first, marked CE, and then the first two,
+        // also marked CE, by an ACK that is not checked. The path is not
+        // capable yet, so the CE marks are not congestion.
+        ecn_ack(&mut r, &mut sender, 2..3, 0, 1, now);
+        ecn_ack(&mut r, &mut sender, 0..3, 0, 3, now);
+        assert!(!sender.is_capable());
+        assert!(r.cwnd() >= cwnd);
+
+        // The fourth packet keeps its mark: the path is capable, and the CE
+        // marks seen during the test are congestion.
+        ecn_ack(&mut r, &mut sender, 3..4, 1, 3, now);
+        assert!(sender.is_capable());
+        assert!(r.cwnd() < cwnd);
+    }
+
+    #[test]
+    fn ecn_ce_on_spurious_loss_is_not_rolled_back() {
+        let cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        let mut r = Recovery::new(&cfg);
+        let mut sender = crate::ecn::EcnSender::new();
+        let mut now = Instant::now();
+
+        // A CE mark ends slow start: CUBIC only rolls back a cut in
+        // congestion avoidance. The fourth packet stays in flight.
+        ecn_send(&mut r, &mut sender, 0, 4, now);
+        now += Duration::from_millis(10);
+        ecn_ack(&mut r, &mut sender, 0..3, 2, 1, now);
+
+        // The eighth packet is acked first, so the fourth and fifth are
+        // declared lost.
+        now += Duration::from_millis(1);
+        ecn_send(&mut r, &mut sender, 4, 4, now);
+        now += Duration::from_millis(10);
+        ecn_ack(&mut r, &mut sender, 7..8, 3, 1, now);
+        assert_eq!(r.lost_count(), 2);
+        let cwnd = r.cwnd();
+
+        // They are acked late, one marked CE: the losses were spurious, but
+        // the congestion was not, so the cut stays.
+        now += Duration::from_millis(1);
+        ecn_ack(&mut r, &mut sender, 3..5, 4, 2, now);
+        assert_eq!(r.lost_spurious_count(), 2);
+        assert_eq!(r.cwnd(), cwnd);
     }
 }
 
