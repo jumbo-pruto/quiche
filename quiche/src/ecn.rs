@@ -43,6 +43,8 @@
 //! packets too would make the opposite mistake: a new path that keeps the marks
 //! would fail for good because the old one cleared them.
 
+use std::time::Instant;
+
 use crate::frame::EcnCounts;
 use crate::packet::Epoch;
 use crate::EcnCodepoint;
@@ -54,13 +56,10 @@ const ECN_TESTING_PACKET_BUDGET: u64 = 10;
 /// Number of PTOs after which testing stops, even if fewer than
 /// `ECN_TESTING_PACKET_BUDGET` datagrams were marked (RFC 9000 Appendix A.4).
 /// If the path drops marked packets, no ACK arrives and only PTOs fire, so
-/// this bounds how long such a path is tested.
+/// this bounds how long such a path is tested. The same budget applies during
+/// the handshake, so that one lost flight doesn't turn ECN off on a path that
+/// supports it.
 const ECN_TESTING_PTO_BUDGET: u32 = 3;
-
-/// Same as `ECN_TESTING_PTO_BUDGET`, while the handshake is not complete.
-/// If the path drops marked packets, each PTO delays the handshake: the first
-/// one already takes about a second with the default initial RTT.
-const ECN_HANDSHAKE_TESTING_PTO_BUDGET: u32 = 1;
 
 /// Number of PTOs in a row, with nothing acked, after which a capable path
 /// stops marking. If the path started to drop marked packets, the PTO probes
@@ -109,8 +108,9 @@ pub(crate) struct EcnSender {
     /// are shared by all packet number spaces, so one number is enough.
     test_start_pkt_num: u64,
 
-    /// Whether the peer reported a CE mark for the current test.
-    testing_ce: bool,
+    /// Send time of the latest packet whose ACK reported a CE mark in the
+    /// current test, before the path was capable.
+    testing_ce: Option<Instant>,
 
     /// Packets sent with ECT(0), for each packet number space.
     sent_ect0: [u64; Epoch::count()],
@@ -138,7 +138,7 @@ impl EcnSender {
             testing_sent: 0,
             testing_ptos: 0,
             test_start_pkt_num: 0,
-            testing_ce: false,
+            testing_ce: None,
             sent_ect0: [0; Epoch::count()],
             acked: Default::default(),
         }
@@ -156,7 +156,7 @@ impl EcnSender {
         self.testing_sent = 0;
         self.testing_ptos = 0;
         self.test_start_pkt_num = next_pkt_num;
-        self.testing_ce = false;
+        self.testing_ce = None;
     }
 
     /// Returns the codepoint for the next datagram on the active path (no
@@ -191,11 +191,10 @@ impl EcnSender {
     /// Records that a PTO fired on the active path (state change).
     ///
     /// `pto_count` is the number of PTOs in a row since something was last
-    /// acked, and `handshake_completed` whether the handshake is complete.
+    /// acked.
     ///
     /// While testing, no marked packet of the test has been acked yet. After
-    /// `ECN_TESTING_PTO_BUDGET` PTOs, or `ECN_HANDSHAKE_TESTING_PTO_BUDGET`
-    /// before the handshake completes, stop marking, in case the path drops
+    /// `ECN_TESTING_PTO_BUDGET` PTOs, stop marking, in case the path drops
     /// marked packets.
     ///
     /// While capable, after `ECN_CAPABLE_PTO_LIMIT` PTOs in a row, the path
@@ -203,18 +202,12 @@ impl EcnSender {
     // TODO: a path that was only down for a while also ends here. Pause
     // marking instead, and test the path again once unmarked packets are
     // acked.
-    pub(crate) fn on_pto(&mut self, pto_count: u32, handshake_completed: bool) {
+    pub(crate) fn on_pto(&mut self, pto_count: u32) {
         match self.state {
             State::Testing => {
                 self.testing_ptos += 1;
 
-                let budget = if handshake_completed {
-                    ECN_TESTING_PTO_BUDGET
-                } else {
-                    ECN_HANDSHAKE_TESTING_PTO_BUDGET
-                };
-
-                if self.testing_ptos >= budget {
+                if self.testing_ptos >= ECN_TESTING_PTO_BUDGET {
                     self.state = State::Unknown;
                 }
             },
@@ -250,21 +243,25 @@ impl EcnSender {
     ///
     /// `counts` are the peer's counts, all zero if the ACK had none. `acked`
     /// are the ECT(0) packets that the ACK newly acknowledges on the active
-    /// path.
+    /// path, and `time_sent` the send time of the largest packet it newly
+    /// acknowledges.
     ///
-    /// Returns `true` if the path is capable and has new CE marks, which are a
-    /// congestion signal (RFC 9002 Section 7.1). When this ACK makes the path
-    /// capable, that includes the CE marks seen during the test.
+    /// If the path is capable and has new CE marks, which are a congestion
+    /// signal (RFC 9002 Section 7.1), returns the send time to reduce the
+    /// congestion window for. When this ACK makes the path capable, CE marks
+    /// seen during the test count, with the send time they were seen for:
+    /// a loss may have reduced the window for them already.
     pub(crate) fn validate(
         &mut self, epoch: Epoch, counts: &EcnCounts, acked: NewlyAckedEct0,
-    ) -> bool {
+        time_sent: Instant,
+    ) -> Option<Instant> {
         let last = self.acked[epoch];
 
         // The counts are the baseline for the next ACK even if they are not
         // checked, fail the check, or the path already failed: marks acked
         // now must not look new to the test of the next path, after
         // `restart()`.
-        let congestion = self.set_baseline(epoch, counts);
+        let congestion = self.set_baseline(epoch, counts).then_some(time_sent);
 
         // Without newly acked ECT(0) packets there is nothing to check, but a
         // CE mark on a capable path is still congestion.
@@ -285,7 +282,7 @@ impl EcnSender {
             ect0.saturating_add(ce) > self.sent_ect0[epoch]
         {
             self.state = State::Failed;
-            return false;
+            return None;
         }
 
         let new_ect0 = ect0 - last.ect0_count;
@@ -296,7 +293,7 @@ impl EcnSender {
         // acked after being declared lost.
         if new_ect0 + new_ce < acked.count {
             self.state = State::Failed;
-            return false;
+            return None;
         }
 
         // Only the ACK of a packet sent in the current test says something
@@ -304,12 +301,14 @@ impl EcnSender {
         if matches!(self.state, State::Testing | State::Unknown) &&
             acked.largest_pkt_num >= self.test_start_pkt_num
         {
-            self.testing_ce |= new_ce > 0;
+            if new_ce > 0 {
+                self.testing_ce = Some(time_sent);
+            }
 
             // A path that sets CE on every packet is not capable, so wait for
             // an ECT(0) packet that arrived unchanged. Until then, the CE
             // marks may not mean congestion. Once the path is capable they
-            // do, so report the ones seen so far.
+            // do, so report the latest one seen so far.
             if new_ect0 > 0 {
                 self.state = State::Capable;
                 return self.testing_ce;
@@ -339,6 +338,8 @@ impl EcnSender {
 mod tests {
     use super::*;
 
+    use std::time::Duration;
+
     fn counts(ect0: u64, ect1: u64, ce: u64) -> EcnCounts {
         EcnCounts {
             ect0_count: ect0,
@@ -352,6 +353,10 @@ mod tests {
             count,
             largest_pkt_num,
         }
+    }
+
+    fn now() -> Instant {
+        Instant::now()
     }
 
     const APP: Epoch = Epoch::Application;
@@ -388,30 +393,18 @@ mod tests {
         send(&mut sender);
 
         for pto_count in 1..ECN_TESTING_PTO_BUDGET {
-            sender.on_pto(pto_count, true);
+            sender.on_pto(pto_count);
             assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
         }
 
-        sender.on_pto(ECN_TESTING_PTO_BUDGET, true);
+        sender.on_pto(ECN_TESTING_PTO_BUDGET);
         assert_eq!(sender.state, State::Unknown);
         assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
 
         // A late ACK of a marked packet can still validate the path.
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
-        assert!(sender.is_capable());
-    }
-
-    #[test]
-    fn marks_only_until_first_pto_in_handshake() {
-        let mut sender = EcnSender::new();
-        send(&mut sender);
-
-        sender.on_pto(1, false);
-        assert_eq!(sender.state, State::Unknown);
-        assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
-
-        // A late ACK of a marked packet can still validate the path.
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -419,15 +412,17 @@ mod tests {
     fn capable_stops_marking_after_pto_limit() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
 
         for pto_count in 1..ECN_CAPABLE_PTO_LIMIT {
-            sender.on_pto(pto_count, true);
+            sender.on_pto(pto_count);
             assert!(sender.is_capable());
             assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
         }
 
-        sender.on_pto(ECN_CAPABLE_PTO_LIMIT, true);
+        sender.on_pto(ECN_CAPABLE_PTO_LIMIT);
         assert!(sender.is_failed());
         assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
     }
@@ -437,7 +432,9 @@ mod tests {
         let mut sender = EcnSender::new();
         send(&mut sender);
 
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_capable());
         assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
     }
@@ -450,7 +447,9 @@ mod tests {
             assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
 
             // The marks are not taken as congestion.
-            assert!(!sender.validate(APP, &counts(0, 0, i + 1), acked(1, i)));
+            assert!(sender
+                .validate(APP, &counts(0, 0, i + 1), acked(1, i), now())
+                .is_none());
             assert!(!sender.is_capable());
         }
 
@@ -461,27 +460,45 @@ mod tests {
     fn ce_while_testing_is_reported_once_capable() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(0, 0, 1), acked(1, 0)));
+        let ce_time_sent = now();
+        assert!(sender
+            .validate(APP, &counts(0, 0, 1), acked(1, 0), ce_time_sent)
+            .is_none());
 
-        // The next packet keeps its mark, so the first CE mark was congestion.
+        // The next packet keeps its mark, so the first CE mark was congestion,
+        // for the packet it was reported for.
         send(&mut sender);
-        assert!(sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert_eq!(
+            sender.validate(
+                APP,
+                &counts(1, 0, 1),
+                acked(1, 1),
+                ce_time_sent + Duration::from_millis(10)
+            ),
+            Some(ce_time_sent)
+        );
         assert!(sender.is_capable());
 
         // It is only reported once.
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(2, 0, 1), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(2, 0, 1), acked(1, 2), now())
+            .is_none());
     }
 
     #[test]
     fn ce_from_old_test_is_not_reported_after_restart() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(0, 0, 1), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 0, 1), acked(1, 0), now())
+            .is_none());
 
         sender.restart(1);
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 1), acked(1, 1), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -495,7 +512,9 @@ mod tests {
         assert!(!sender.set_baseline(APP, &counts(0, 0, 1)));
 
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 1), acked(1, 1), now())
+            .is_none());
         assert!(sender.is_capable());
 
         assert!(sender.set_baseline(APP, &counts(1, 0, 2)));
@@ -508,7 +527,9 @@ mod tests {
 
         // A marked packet was acked, but no count went up. This is also
         // the case when the ACK has no ECN counts.
-        assert!(!sender.validate(APP, &counts(0, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
         assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
     }
@@ -519,7 +540,9 @@ mod tests {
         send(&mut sender);
 
         // Only one ECT(0) packet was sent.
-        assert!(!sender.validate(APP, &counts(5, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(5, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -530,7 +553,9 @@ mod tests {
         send(&mut sender);
 
         // Every marked packet arrived, one of them as CE.
-        assert!(sender.validate(APP, &counts(1, 0, 1), acked(2, 1)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 1), acked(2, 1), now())
+            .is_some());
         assert!(sender.is_capable());
     }
 
@@ -540,7 +565,9 @@ mod tests {
         send(&mut sender);
 
         // CE is only set on packets sent as ECT, and only one was sent.
-        assert!(!sender.validate(APP, &counts(0, 0, 5), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 0, 5), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -555,7 +582,9 @@ mod tests {
 
         // Only one ECT(0) packet was sent in the Initial space, although
         // four were sent in total.
-        assert!(!sender.validate(Epoch::Initial, &counts(4, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(Epoch::Initial, &counts(4, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -565,7 +594,9 @@ mod tests {
         send(&mut sender);
 
         // We never send ECT(1).
-        assert!(!sender.validate(APP, &counts(1, 1, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 1, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -574,10 +605,14 @@ mod tests {
         let mut sender = EcnSender::new();
         send(&mut sender);
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(2, 0, 0), acked(2, 1)));
+        assert!(sender
+            .validate(APP, &counts(2, 0, 0), acked(2, 1), now())
+            .is_none());
 
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 2), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -585,7 +620,9 @@ mod tests {
     fn nothing_to_check_without_newly_acked_marks() {
         let mut sender = EcnSender::new();
 
-        assert!(!sender.validate(APP, &counts(0, 0, 0), acked(0, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 0, 0), acked(0, 0), now())
+            .is_none());
         assert_eq!(sender.state, State::Testing);
     }
 
@@ -593,10 +630,14 @@ mod tests {
     fn ce_after_capable_is_reported() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
 
         send(&mut sender);
-        assert!(sender.validate(APP, &counts(1, 0, 1), acked(1, 1)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 1), acked(1, 1), now())
+            .is_some());
         assert!(sender.is_capable());
     }
 
@@ -604,9 +645,13 @@ mod tests {
     fn failed_is_final_on_the_same_path() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(0, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 0, 0), acked(1, 0), now())
+            .is_none());
 
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -617,10 +662,14 @@ mod tests {
         send_in(&mut sender, Epoch::Initial);
         send(&mut sender);
 
-        assert!(!sender.validate(Epoch::Initial, &counts(2, 0, 0), acked(2, 1)));
+        assert!(sender
+            .validate(Epoch::Initial, &counts(2, 0, 0), acked(2, 1), now())
+            .is_none());
 
         // The application space counts from zero again (not a drop).
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 2), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -631,7 +680,9 @@ mod tests {
         // Packets 0 and 1 on the first path, both acked.
         send(&mut sender);
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(2, 0, 0), acked(2, 1)));
+        assert!(sender
+            .validate(APP, &counts(2, 0, 0), acked(2, 1), now())
+            .is_none());
         assert!(sender.is_capable());
 
         // The active path changes before packet 2 is sent.
@@ -641,7 +692,9 @@ mod tests {
 
         // The peer keeps counting from 2: this is a valid ACK of packet 2,
         // not more marks than were sent.
-        assert!(!sender.validate(APP, &counts(3, 0, 0), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(3, 0, 0), acked(1, 2), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -657,11 +710,15 @@ mod tests {
         send(&mut sender);
 
         // A late ACK of packet 1 says nothing about the new path.
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 1)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 1), now())
+            .is_none());
         assert!(sender.is_testing());
 
         // The ACK of packet 2 does.
-        assert!(!sender.validate(APP, &counts(3, 0, 0), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(3, 0, 0), acked(1, 2), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -669,13 +726,17 @@ mod tests {
     fn new_path_that_clears_marks_fails() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
 
         sender.restart(1);
         send(&mut sender);
 
         // Packet 1 was acked, but the counts did not go up.
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 1)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 1), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 
@@ -683,14 +744,18 @@ mod tests {
     fn restart_after_failure_tests_again() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(0, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 0, 0), acked(1, 0), now())
+            .is_none());
         assert_eq!(send(&mut sender), EcnCodepoint::NotEct);
 
         sender.restart(2);
         assert_eq!(send(&mut sender), EcnCodepoint::Ect0);
 
         // The peer counted packet 0 as Not-ECT, so its counts start at 0.
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 2), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -701,7 +766,9 @@ mod tests {
         send(&mut sender);
 
         // The first path changes ECT(0) into ECT(1).
-        assert!(!sender.validate(APP, &counts(0, 2, 0), acked(2, 1)));
+        assert!(sender
+            .validate(APP, &counts(0, 2, 0), acked(2, 1), now())
+            .is_none());
         assert!(sender.is_failed());
 
         sender.restart(10);
@@ -709,7 +776,9 @@ mod tests {
 
         // The peer's ECT(1) count stays at 2 for the whole connection. The
         // new path keeps the marks, so it changes nothing.
-        assert!(!sender.validate(APP, &counts(1, 2, 0), acked(1, 10)));
+        assert!(sender
+            .validate(APP, &counts(1, 2, 0), acked(1, 10), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -720,17 +789,23 @@ mod tests {
         send(&mut sender);
 
         // The path changes the first mark to ECT(1).
-        assert!(!sender.validate(APP, &counts(0, 1, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 1, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_failed());
 
         // The second packet is acked after being declared lost, so the ACK
         // newly acks no ECT(0) packet.
-        assert!(!sender.validate(APP, &counts(0, 2, 0), acked(0, 0)));
+        assert!(sender
+            .validate(APP, &counts(0, 2, 0), acked(0, 0), now())
+            .is_none());
 
         // A new path that keeps the marks is not blamed for it.
         sender.restart(2);
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 2, 0), acked(1, 2)));
+        assert!(sender
+            .validate(APP, &counts(1, 2, 0), acked(1, 2), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -738,7 +813,9 @@ mod tests {
     fn ce_acked_while_failed_is_not_new_after_restart() {
         let mut sender = EcnSender::new();
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
         assert!(sender.is_capable());
 
         // Two more marked packets, then nothing is acked for 3 PTOs.
@@ -746,19 +823,23 @@ mod tests {
         send(&mut sender);
 
         for pto_count in 1..=ECN_CAPABLE_PTO_LIMIT {
-            sender.on_pto(pto_count, true);
+            sender.on_pto(pto_count);
         }
 
         assert!(sender.is_failed());
 
         // Both are acked late, CE marked.
-        assert!(!sender.validate(APP, &counts(1, 0, 2), acked(2, 2)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 2), acked(2, 2), now())
+            .is_none());
 
         // The next path keeps the marks and sees no congestion: its first
         // ACK must not report the old CE marks as new.
         sender.restart(10);
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(2, 0, 2), acked(1, 10)));
+        assert!(sender
+            .validate(APP, &counts(2, 0, 2), acked(1, 10), now())
+            .is_none());
         assert!(sender.is_capable());
     }
 
@@ -766,7 +847,9 @@ mod tests {
     fn old_path_marks_hide_new_path_for_one_ack() {
         let mut sender = EcnSender::new();
         send(&mut sender); // Packet 0, on the old path.
-        assert!(!sender.validate(APP, &counts(1, 0, 0), acked(1, 0)));
+        assert!(sender
+            .validate(APP, &counts(1, 0, 0), acked(1, 0), now())
+            .is_none());
 
         send(&mut sender); // Packets 1 and 2, still in flight on the old
         send(&mut sender); // path when the active path changes.
@@ -776,12 +859,16 @@ mod tests {
 
         // One ACK acks all four. Only the new path's packets are checked,
         // and the old path's marks hide that they were cleared.
-        assert!(!sender.validate(APP, &counts(3, 0, 0), acked(2, 4)));
+        assert!(sender
+            .validate(APP, &counts(3, 0, 0), acked(2, 4), now())
+            .is_none());
         assert!(sender.is_capable());
 
         // The next ACK of the new path's packets alone fails the check.
         send(&mut sender);
-        assert!(!sender.validate(APP, &counts(3, 0, 0), acked(1, 5)));
+        assert!(sender
+            .validate(APP, &counts(3, 0, 0), acked(1, 5), now())
+            .is_none());
         assert!(sender.is_failed());
     }
 }

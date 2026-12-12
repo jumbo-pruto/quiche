@@ -14955,6 +14955,82 @@ fn ecn_sender_stops_when_every_packet_is_marked_ce(
     assert_eq!(info.ecn, EcnCodepoint::NotEct);
 }
 
+/// Runs a connection whose first data packets see one loss and, if `with_ce`,
+/// CE marks on the others, so that the path is still tested. Returns the
+/// client's congestion window once a later packet made the path capable.
+fn ecn_cwnd_after_loss_while_testing(with_ce: bool) -> usize {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    // The network changes ECT(0) into CE, if `with_ce`.
+    let mark = |flight: &mut Vec<(Vec<u8>, SendInfo)>| {
+        for (_, info) in flight.iter_mut() {
+            if with_ce && info.ecn == EcnCodepoint::Ect0 {
+                info.ecn = EcnCodepoint::Ce;
+            }
+        }
+    };
+
+    while !pipe.client.is_established() || !pipe.server.is_established() {
+        let mut flight =
+            test_utils::emit_flight(&mut pipe.client).unwrap_or_default();
+        mark(&mut flight);
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let flight =
+            test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    }
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    // With CE marks only, the test is still waiting for an unchanged packet.
+    assert_eq!(pipe.client.ecn_sender.unwrap().is_capable(), !with_ce);
+
+    // The first packet is lost, the others arrive.
+    let mut flight = Vec::new();
+    for _ in 0..5 {
+        pipe.client.stream_send(4, &[0; 500], false).unwrap();
+        flight.extend(
+            test_utils::emit_flight(&mut pipe.client).unwrap_or_default(),
+        );
+    }
+
+    flight.remove(0);
+    mark(&mut flight);
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert_eq!(pipe.client.lost_count, 1);
+
+    // A packet sent after the loss arrives unchanged.
+    pipe.client.stream_send(4, &[0; 500], false).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    pipe.client.paths.get_active().unwrap().recovery.cwnd()
+}
+
+#[test]
+fn ecn_ce_while_testing_and_loss_reduce_cwnd_once() {
+    // The CE marks were reported for packets sent before the loss reduced
+    // the window, in the same round trip: no second reduction.
+    assert_eq!(
+        ecn_cwnd_after_loss_while_testing(true),
+        ecn_cwnd_after_loss_while_testing(false)
+    );
+}
+
 #[rstest]
 fn ecn_ce_mark_reduces_cwnd(#[values("cubic", "reno")] cc_algorithm_name: &str) {
     let mut pipe = ecn_client_pipe(cc_algorithm_name);
@@ -15053,7 +15129,7 @@ fn drop_marked_client_dgrams(
 }
 
 #[test]
-fn ecn_dropped_marks_stop_testing_after_one_pto_in_handshake() {
+fn ecn_dropped_marks_stop_testing_after_three_ptos_in_handshake() {
     let mut buf = [0; 65535];
 
     let mut config = test_utils::Pipe::default_config("cubic").unwrap();
@@ -15062,10 +15138,10 @@ fn ecn_dropped_marks_stop_testing_after_one_pto_in_handshake() {
 
     let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
 
-    // During the handshake, testing must stop after the first PTO, not after
-    // 10 marked packets.
+    // During the handshake, testing stops after three PTOs, before 10 marked
+    // packets are sent.
     let (len, ptos) = drop_marked_client_dgrams(&mut pipe, &mut buf);
-    assert_eq!(ptos, 1);
+    assert_eq!(ptos, 3);
 
     // The unmarked datagram gets through and the handshake completes.
     assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
@@ -15073,6 +15149,31 @@ fn ecn_dropped_marks_stop_testing_after_one_pto_in_handshake() {
     while !pipe.client.is_established() || !pipe.server.is_established() {
         pipe.advance().unwrap();
     }
+}
+
+#[test]
+fn ecn_one_lost_handshake_flight_keeps_ecn() {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+    config.set_initial_rtt(Duration::from_millis(1));
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    // The client's first flight is lost, as on any lossy path.
+    pipe.client.send(&mut buf).unwrap();
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
+    // The marked probe gets through: the path is ECN capable.
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
 }
 
 #[test]

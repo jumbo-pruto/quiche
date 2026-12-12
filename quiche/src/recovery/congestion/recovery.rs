@@ -763,7 +763,11 @@ impl RecoveryOps for LegacyRecovery {
         // 13.4.2.1). Its CE marks are still a congestion signal, once the path
         // is ECN capable (RFC 9002 Section 7.1).
         if let Some(EcnAck { sender, counts }) = ecn {
-            let new_ce = if Some(largest_acked_pkt_num) > largest_acked_before {
+            let time_sent = largest_newly_acked.time_sent;
+
+            let ce_time_sent = if Some(largest_acked_pkt_num) >
+                largest_acked_before
+            {
                 let mut ect0 = NewlyAckedEct0::default();
 
                 for a in self
@@ -775,16 +779,19 @@ impl RecoveryOps for LegacyRecovery {
                     ect0.largest_pkt_num = ect0.largest_pkt_num.max(a.pkt_num);
                 }
 
-                sender.validate(epoch, counts, ect0)
+                sender.validate(epoch, counts, ect0, time_sent)
             } else {
-                sender.set_baseline(epoch, counts)
+                sender.set_baseline(epoch, counts).then_some(time_sent)
             };
 
-            if new_ce {
+            // Nothing changes if the packet was sent before the current
+            // recovery period started: one reduction per round trip, even for
+            // CE marks seen while the path was tested.
+            if let Some(ce_time_sent) = ce_time_sent {
                 self.congestion.on_congestion_event(
                     self.bytes_in_flight.get(),
                     0,
-                    largest_newly_acked.time_sent,
+                    ce_time_sent,
                     CongestionEventCause::Ecn,
                     now,
                 );

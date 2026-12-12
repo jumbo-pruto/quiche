@@ -7483,10 +7483,7 @@ impl<F: BufFactory> Connection<F> {
                     // threshold loss detection.
                     if p.active() && p.recovery.pto_count() > pto_count {
                         if let Some(ecn_sender) = self.ecn_sender.as_mut() {
-                            ecn_sender.on_pto(
-                                p.recovery.pto_count(),
-                                handshake_status.completed,
-                            );
+                            ecn_sender.on_pto(p.recovery.pto_count());
                         }
                     }
 
